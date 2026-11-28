@@ -159,9 +159,17 @@ struct nm_iwreq      { char iw_ifname[IFNAMSIZ]; union nm_iwreq_data u; };
 #define NM_CTRL_ATTR_FAMILY_ID      1
 #define NM_CTRL_ATTR_FAMILY_NAME    2
 #define NM_NL80211_CMD_GET_STATION      17
+#define NM_NL80211_CMD_GET_SCAN         32
 #define NM_NL80211_ATTR_IFINDEX         3
 #define NM_NL80211_ATTR_MAC             6
 #define NM_NL80211_ATTR_STA_INFO        21
+#define NM_NL80211_ATTR_BSS             47
+#define NM_NL80211_BSS_BSSID            1
+#define NM_NL80211_BSS_FREQUENCY        2
+#define NM_NL80211_BSS_IES              6
+#define NM_NL80211_BSS_STATUS           9
+#define NM_NL80211_BSS_ASSOCIATED       1
+#define NM_NL80211_STA_INFO_SIGNAL      7
 #define NM_NL80211_STA_INFO_TX_BITRATE  8
 #define NM_NL80211_RATE_INFO_BITRATE    1
 #define NM_NL80211_RATE_INFO_BITRATE32  5
@@ -240,12 +248,18 @@ static int nm_is_vpn(short flags, const char *iface)
 	       !strncmp(iface, "zt", 2);
 }
 
-static int nm_is_wireless(int sock, const char *iface)
+enum nm_wifi_api { NM_WIFI_NONE, NM_WIFI_WEXT, NM_WIFI_CFG80211 };
+
+static enum nm_wifi_api nm_is_wireless(int sock, const char *iface)
 {
 	struct nm_iwreq wrq;
 	memset(&wrq, 0, sizeof(wrq));
 	strncpy(wrq.iw_ifname, iface, IFNAMSIZ - 1);
-	return ioctl(sock, SIOCGIWNAME, &wrq) >= 0;
+	if (ioctl(sock, SIOCGIWNAME, &wrq) >= 0)
+		return NM_WIFI_WEXT;
+	char path[sizeof("/sys/class/net//phy80211") + IFNAMSIZ];
+	snprintf(path, sizeof(path), "/sys/class/net/%.*s/phy80211", IFNAMSIZ - 1, iface);
+	return access(path, F_OK) == 0 ? NM_WIFI_CFG80211 : NM_WIFI_NONE;
 }
 
 static int nm_get_link(int sock, const char *iface)
@@ -502,10 +516,9 @@ static size_t nm_nl_put(void *buf, size_t off, unsigned short type, const void *
  * process lifetime. Returns -1 if generic netlink / nl80211 is unavailable. */
 static int nm_nl80211_family_id(void)
 {
-	static int cached = -2; /* -2 = not yet resolved */
-	if (cached != -2)
+	static int cached = -1;
+	if (cached >= 0)
 		return cached;
-	cached = -1;
 
 	int sock = socket(AF_NETLINK, SOCK_RAW, NM_NETLINK_GENERIC);
 	if (sock < 0)
@@ -554,11 +567,102 @@ static int nm_nl80211_family_id(void)
 	return cached;
 }
 
+/* Only the BSS marked associated by cfg80211 represents the current link.
+ * Its information elements carry the SSID as bytes, including for non-ASCII names. */
+static int nm_read_associated_bss(const struct rtattr *bss, char *ssid, char *bssid, int *freq)
+{
+	const uint8_t *mac = NULL, *ies = NULL;
+	int ies_len = 0, mhz = 0, associated = 0;
+	int len = RTA_PAYLOAD(bss);
+	struct rtattr *attr = RTA_DATA(bss);
+	for (; RTA_OK(attr, len); attr = RTA_NEXT(attr, len)) {
+		switch (attr->rta_type) {
+		case NM_NL80211_BSS_STATUS:
+			associated = RTA_PAYLOAD(attr) == 4 && *(uint32_t *)RTA_DATA(attr) == NM_NL80211_BSS_ASSOCIATED;
+			break;
+		case NM_NL80211_BSS_BSSID:
+			if (RTA_PAYLOAD(attr) == 6)
+				mac = RTA_DATA(attr);
+			break;
+		case NM_NL80211_BSS_FREQUENCY:
+			if (RTA_PAYLOAD(attr) == 4)
+				mhz = *(uint32_t *)RTA_DATA(attr);
+			break;
+		case NM_NL80211_BSS_IES:
+			ies = RTA_DATA(attr);
+			ies_len = RTA_PAYLOAD(attr);
+			break;
+		}
+	}
+	if (!associated || !mac)
+		return 0;
+	snprintf(bssid, 18, "%02x:%02x:%02x:%02x:%02x:%02x",
+	         mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+	*freq = mhz;
+	while (ies_len >= 2 && ies[1] <= ies_len - 2) {
+		if (ies[0] == 0 && ies[1] <= NM_IW_ESSID_MAX) {
+			memcpy(ssid, ies + 2, ies[1]);
+			ssid[ies[1]] = '\0';
+			break;
+		}
+		ies_len -= 2 + ies[1];
+		ies += 2 + ies[1];
+	}
+	return 1;
+}
+
+/* Read the kernel's existing BSS list, without starting a radio scan. */
+static int nm_get_association(const char *iface, char *ssid, char *bssid, int *freq)
+{
+	int family = nm_nl80211_family_id();
+	uint32_t idx = if_nametoindex(iface);
+	if (family < 0 || !idx)
+		return 0;
+	int sock = socket(AF_NETLINK, SOCK_RAW, NM_NETLINK_GENERIC);
+	if (sock < 0)
+		return 0;
+	struct timeval tv = { 0, 300000 };
+	setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	struct {
+		struct nlmsghdr hdr;
+		struct nm_genlmsghdr genl;
+		char attr[RTA_SPACE(sizeof(idx))];
+	} request = { .hdr = { .nlmsg_type = family, .nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP, .nlmsg_seq = 1 },
+	              .genl = { .cmd = NM_NL80211_CMD_GET_SCAN } };
+	request.hdr.nlmsg_len = nm_nl_put(&request, sizeof(request.hdr) + sizeof(request.genl),
+	                                 NM_NL80211_ATTR_IFINDEX, &idx, sizeof(idx));
+	int found = 0;
+	if (send(sock, &request, request.hdr.nlmsg_len, 0) < 0)
+		goto done;
+	uint8_t buf[32768];
+	ssize_t n;
+	while ((n = recv(sock, buf, sizeof(buf), 0)) > 0) {
+		for (struct nlmsghdr *h = (struct nlmsghdr *)buf; n >= (ssize_t)sizeof(*h) && NLMSG_OK(h, (size_t)n); h = NLMSG_NEXT(h, n)) {
+			if (h->nlmsg_type == NLMSG_DONE || h->nlmsg_type == NLMSG_ERROR)
+				goto done;
+			if (h->nlmsg_type != family || h->nlmsg_len < NLMSG_LENGTH(sizeof(request.genl)))
+				continue;
+			int len = NLMSG_PAYLOAD(h, sizeof(request.genl));
+			struct rtattr *a = (struct rtattr *)((char *)NLMSG_DATA(h) + sizeof(request.genl));
+			for (; RTA_OK(a, len); a = RTA_NEXT(a, len)) {
+				if ((a->rta_type & NLA_TYPE_MASK) == NM_NL80211_ATTR_BSS &&
+				    nm_read_associated_bss(a, ssid, bssid, freq)) {
+					found = 1;
+					goto done;
+				}
+			}
+		}
+	}
+done:
+	close(sock);
+	return found;
+}
+
 /* Current TX bitrate in bps via nl80211 GET_STATION; returns 0 when
  * unavailable. Used as a fallback for SIOCGIWRATE (see below), which some
  * 802.11n USB dongles (e.g. rt2800usb / RT2870-RT3070) get stuck reporting
  * a stale legacy OFDM floor rate once running at real HT rates. */
-static int nm_get_wlan_bitrate_nl80211(const char *iface, const uint8_t mac[6])
+static int nm_get_wlan_bitrate_nl80211(const char *iface, const uint8_t mac[6], int *signal)
 {
 	int family = nm_nl80211_family_id();
 	if (family < 0)
@@ -606,12 +710,14 @@ static int nm_get_wlan_bitrate_nl80211(const char *iface, const uint8_t mac[6])
 	int rtl = (int)(rnlh->nlmsg_len - NLMSG_ALIGN(sizeof(*rnlh)) - sizeof(struct nm_genlmsghdr));
 	int bps = 0;
 	for (; RTA_OK(rta, rtl); rta = RTA_NEXT(rta, rtl)) {
-		if (rta->rta_type != NM_NL80211_ATTR_STA_INFO)
+		if ((rta->rta_type & NLA_TYPE_MASK) != NM_NL80211_ATTR_STA_INFO)
 			continue;
 		struct rtattr *sinfo = (struct rtattr *)RTA_DATA(rta);
 		int sinfo_len = (int)RTA_PAYLOAD(rta);
 		for (; RTA_OK(sinfo, sinfo_len); sinfo = RTA_NEXT(sinfo, sinfo_len)) {
-			if (sinfo->rta_type != NM_NL80211_STA_INFO_TX_BITRATE)
+			if (signal && sinfo->rta_type == NM_NL80211_STA_INFO_SIGNAL && RTA_PAYLOAD(sinfo) == 1)
+				*signal = *(int8_t *)RTA_DATA(sinfo);
+			if ((sinfo->rta_type & NLA_TYPE_MASK) != NM_NL80211_STA_INFO_TX_BITRATE)
 				continue;
 			struct rtattr *rinfo = (struct rtattr *)RTA_DATA(sinfo);
 			int rinfo_len = (int)RTA_PAYLOAD(sinfo);
@@ -634,7 +740,7 @@ static int nm_get_wlan_bitrate_nl80211(const char *iface, const uint8_t mac[6])
  * speed (see above), and that wrong value isn't reliably bounded by the
  * 802.11a/g 54 Mb/s ceiling on every driver, so nl80211 is always consulted
  * rather than only below some ioctl-value threshold. */
-static int nm_get_wlan_bitrate(int sock, const char *iface)
+static int nm_get_wlan_bitrate(int sock, const char *iface, const char *bssid, int *signal)
 {
 	struct nm_iwreq wrq;
 	memset(&wrq, 0, sizeof(wrq));
@@ -643,12 +749,11 @@ static int nm_get_wlan_bitrate(int sock, const char *iface)
 	if (ioctl(sock, SIOCGIWRATE, &wrq) >= 0 && wrq.u.param.value > 0)
 		bps = (int)wrq.u.param.value;
 
-	char bssidbuf[18];
-	if (nm_get_wlan_bssid(sock, iface, bssidbuf, sizeof(bssidbuf))) {
+	if (*bssid) {
 		uint8_t mac[6];
-		if (sscanf(bssidbuf, "%2hhx:%2hhx:%2hhx:%2hhx:%2hhx:%2hhx",
+		if (sscanf(bssid, "%2hhx:%2hhx:%2hhx:%2hhx:%2hhx:%2hhx",
 		           &mac[0], &mac[1], &mac[2], &mac[3], &mac[4], &mac[5]) == 6) {
-			int nl_bps = nm_get_wlan_bitrate_nl80211(iface, mac);
+			int nl_bps = nm_get_wlan_bitrate_nl80211(iface, mac, signal);
 			if (nl_bps > bps)
 				bps = nl_bps;
 		}
@@ -1202,15 +1307,22 @@ static int nm_gather_and_write(int force)
 
 		if (wireless) {
 			ssid[0] = '\0';
-			nm_get_wlan_ssid(sock, iface, ssid, sizeof(ssid));
 			char bssidbuf[18] = {};
-			int bssid_ok = if_running ? nm_get_wlan_bssid(sock, iface, bssidbuf, sizeof(bssidbuf)) : 0;
-			int freq_mhz = if_running ? nm_get_wlan_freq_mhz(sock, iface) : 0;
-			int bitrate  = if_running ? nm_get_wlan_bitrate(sock, iface) : 0;
-			int sig      = if_running ? nm_get_wlan_signal(sock, iface) : 0;
+			int link = if_running, freq_mhz = 0, sig = 0;
+			if (wireless == NM_WIFI_WEXT) {
+				nm_get_wlan_ssid(sock, iface, ssid, sizeof(ssid));
+				if (if_running) {
+					nm_get_wlan_bssid(sock, iface, bssidbuf, sizeof(bssidbuf));
+					freq_mhz = nm_get_wlan_freq_mhz(sock, iface);
+					sig = nm_get_wlan_signal(sock, iface);
+				}
+			} else if (if_running) {
+				link = nm_get_association(iface, ssid, bssidbuf, &freq_mhz);
+			}
+			int bitrate = link ? nm_get_wlan_bitrate(sock, iface, bssidbuf, wireless == NM_WIFI_CFG80211 ? &sig : NULL) : 0;
 
 			off += snprintf(buf + off, sizeof(buf) - off,
-				",\n      \"link\": %s", if_running ? "true" : "false");
+				",\n      \"link\": %s", link ? "true" : "false");
 			off += snprintf(buf + off, sizeof(buf) - off,
 				",\n      \"ssid\": \"");
 			for (char *p = ssid; *p && off + 4 < (int)sizeof(buf); p++) {
@@ -1220,7 +1332,7 @@ static int nm_gather_and_write(int force)
 					buf[off++] = *p;
 			}
 			off += snprintf(buf + off, sizeof(buf) - off, "\"");
-			if (bssid_ok)
+			if (bssidbuf[0])
 				off += snprintf(buf + off, sizeof(buf) - off,
 					",\n      \"bssid\": \"%s\"", bssidbuf);
 			if (freq_mhz > 0) {
@@ -1237,7 +1349,7 @@ static int nm_gather_and_write(int force)
 			if (sig != 0)
 				off += snprintf(buf + off, sizeof(buf) - off,
 					",\n      \"signal_dbm\": %d", sig);
-			if (if_running) {
+			if (link) {
 				char keyMgmt[64] = {}, pairwise[64] = {};
 				nm_get_wpa_status_cached(iface, bssidbuf, ssid, keyMgmt, sizeof(keyMgmt), pairwise, sizeof(pairwise));
 				if (keyMgmt[0])
@@ -1249,7 +1361,7 @@ static int nm_gather_and_write(int force)
 			}
 			if (verbose)
 				LOG("netmon:   wlan link=%d ssid='%s' bssid=%s freq=%d ch=%d rate=%d sig=%d\n",
-					if_running, ssid, bssidbuf,
+					link, ssid, bssidbuf,
 					freq_mhz, nm_freq_to_channel(freq_mhz), bitrate, sig);
 		} else {
 			int link = nm_get_link(sock, iface);
