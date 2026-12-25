@@ -22,9 +22,11 @@
  *   RESOLVE,<host>            → resolve <host> via getaddrinfo (AF_INET)
  *                               (exitcode 0 = resolved, 1 = failed)
  *   NETSCAN,<cidr>,<port>[,<port>...]
- *                             → active TCP connect-scan of <cidr> (max /24,
- *                               i.e. up to 256 host addresses) against the
- *                               given ports, writes /var/run/netscan
+ *                             → active TCP connect-scan of <cidr> against the
+ *                               given ports, writes /var/run/netscan. Up to a
+ *                               /20 every address is scanned, in larger
+ *                               networks the /20 around the given address plus
+ *                               the hosts in the ARP table
  *                               (exitcode 0 = scan completed, 1 = bad params).
  *                               Blocks the caller for the scan's duration
  *                               (bounded, see NETSCAN block below) - same
@@ -2218,14 +2220,16 @@ static int doResolve(const char *host)
  * gethostbyaddr(): those block on the system resolver with no
  * caller-controllable timeout (several seconds per host on an unreachable
  * or non-responding nameserver), which would defeat the point of bounding
- * the scan at all. Bounded by DNS_TIMEOUT_MS via poll(), one nameserver
- * (the first one in /etc/resolv.conf), one UDP datagram, one wait, no
- * retries.
+ * the scan at all. Bounded by DNS_TIMEOUT_MS via poll(), up to
+ * NM_MAX_NAMESERVERS from /etc/resolv.conf, one UDP datagram and one wait
+ * each. A nameserver that keeps not answering is skipped for the rest of the
+ * scan.
  * ============================================================ */
 
 #define NETSCAN_PATH        "/var/run/netscan"
 #define NETSCAN_TMP         "/var/run/netscan.tmp"
-#define NETSCAN_MAX_HOSTS   256   /* caller must chunk anything bigger than a /24 */
+#define NETSCAN_MIN_PREFIX  20    /* largest network that is scanned completely, takes about 66s with two ports */
+#define NETSCAN_MAX_HOSTS   5120  /* a complete /20 plus up to 1024 hosts from the ARP table */
 #define NETSCAN_MAX_PORTS   8
 #define NETSCAN_BATCH       128   /* concurrency cap: max simultaneously in-flight connects.
                                     * Not the lever for pacing (see NETSCAN_DISPATCH_US) - just
@@ -2245,6 +2249,8 @@ static int doResolve(const char *host)
 #define NETSCAN_MAX_OPEN    256   /* result buffer cap */
 #define DNS_TIMEOUT_MS      300   /* per host, reverse PTR lookup */
 #define DNS_NAME_MAX        256
+#define NM_MAX_NAMESERVERS  3
+#define DNS_MAX_FAILURES    3     /* a nameserver is not asked again during a scan after this many timeouts in a row */
 
 typedef struct {
 	uint32_t ip;   /* host order */
@@ -2367,41 +2373,89 @@ static const char *ip_to_str(uint32_t ip)
 	return buf;
 }
 
-/* Reverse-resolves ip (host order) to a hostname via a single PTR query to
- * the first nameserver in /etc/resolv.conf, bounded by DNS_TIMEOUT_MS.
- * Leaves out[0] = '\0' on any failure/timeout/missing resolv.conf. */
-static void nm_dns_reverse_lookup(uint32_t ip, char *out, size_t outsz)
-{
-	out[0] = '\0';
+typedef struct {
+	struct sockaddr_storage addr;
+	socklen_t len;
+	char ip[64];
+	int failures;   /* in a row, see DNS_MAX_FAILURES */
+} nm_nameserver_t;
 
-	char nsIp[64] = {0};
+static nm_nameserver_t g_nameservers[NM_MAX_NAMESERVERS];
+static int g_nameserver_count = 0;
+
+/* Reads the IPv4 and IPv6 nameservers from /etc/resolv.conf. Caller must
+ * hold g_netscan_mutex. */
+static void nm_load_nameservers(void)
+{
+	g_nameserver_count = 0;
 	FILE *f = fopen("/etc/resolv.conf", "r");
 	if (!f)
 		return;
 	char line[256];
-	while (fgets(line, sizeof(line), f)) {
-		char probe[64];
-		if (sscanf(line, "nameserver %63s", probe) == 1) {
-			strncpy(nsIp, probe, sizeof(nsIp) - 1);
-			break;
+	while (fgets(line, sizeof(line), f) && g_nameserver_count < NM_MAX_NAMESERVERS) {
+		nm_nameserver_t *ns = &g_nameservers[g_nameserver_count];
+		if (sscanf(line, "nameserver %63s", ns->ip) != 1)
+			continue;
+		struct addrinfo hints, *res = NULL;
+		memset(&hints, 0, sizeof(hints));
+		hints.ai_family = AF_UNSPEC;
+		hints.ai_socktype = SOCK_DGRAM;
+		hints.ai_flags = AI_NUMERICHOST | AI_NUMERICSERV;
+		if (getaddrinfo(ns->ip, "53", &hints, &res) != 0) {   /* also handles fe80::1%eth0 */
+			if (verbose) LOG("dns: nameserver '%s' is not a valid address, skipping\n", ns->ip);
+			continue;
 		}
+		memcpy(&ns->addr, res->ai_addr, res->ai_addrlen);
+		ns->len = res->ai_addrlen;
+		ns->failures = 0;
+		freeaddrinfo(res);
+		g_nameserver_count++;
 	}
 	fclose(f);
-	if (!nsIp[0])
-	{
-		if (verbose) LOG("dns: no nameserver in /etc/resolv.conf\n");
-		return;
-	}
+	if (verbose && g_nameserver_count == 0) LOG("dns: no nameserver in /etc/resolv.conf\n");
+}
 
-	struct sockaddr_in ns;
-	memset(&ns, 0, sizeof(ns));
-	ns.sin_family = AF_INET;
-	ns.sin_port = htons(53);
-	if (inet_pton(AF_INET, nsIp, &ns.sin_addr) != 1)
-	{
-		if (verbose) LOG("dns: nameserver '%s' is not a valid IPv4 address, skipping\n", nsIp);
-		return;
+/* Sends the query to the first nameserver that answers. Returns the length
+ * of the response or -1. */
+static ssize_t nm_dns_query(uint32_t ip, const unsigned char *q, int qlen, unsigned char *resp, size_t respsz)
+{
+	for (int i = 0; i < g_nameserver_count; i++) {
+		nm_nameserver_t *ns = &g_nameservers[i];
+		if (ns->failures >= DNS_MAX_FAILURES)
+			continue;
+		int fd = socket(ns->addr.ss_family, SOCK_DGRAM, 0);
+		if (fd < 0) {
+			if (verbose) LOG("dns: socket: %s\n", strerror(errno));
+			ns->failures = DNS_MAX_FAILURES;
+			continue;
+		}
+		/* connect() makes the kernel drop answers from anyone else */
+		if (connect(fd, (struct sockaddr *)&ns->addr, ns->len) < 0 || send(fd, q, qlen, 0) < 0) {
+			if (verbose) LOG("dns: send to %s: %s\n", ns->ip, strerror(errno));
+			ns->failures = DNS_MAX_FAILURES;
+			close(fd);
+			continue;
+		}
+		struct pollfd pfd = { .fd = fd, .events = POLLIN };
+		int pr = poll(&pfd, 1, DNS_TIMEOUT_MS);
+		ssize_t rlen = pr > 0 ? recv(fd, resp, respsz, 0) : -1;
+		close(fd);
+		if (rlen >= 0) {
+			ns->failures = 0;
+			return rlen;
+		}
+		if (verbose) LOG("dns: %s query to %s %s\n", ip_to_str(ip), ns->ip,
+			pr == 0 ? "timed out" : strerror(errno));
+		ns->failures++;
 	}
+	return -1;
+}
+
+/* Reverse-resolves ip (host order) to a hostname via a PTR query, bounded by
+ * DNS_TIMEOUT_MS per nameserver. Leaves out[0] = '\0' on any failure. */
+static void nm_dns_reverse_lookup(uint32_t ip, char *out, size_t outsz)
+{
+	out[0] = '\0';
 
 	unsigned char q[300];
 	int qlen = 0;
@@ -2428,32 +2482,10 @@ static void nm_dns_reverse_lookup(uint32_t ip, char *out, size_t outsz)
 	q[qlen++] = 0x00; q[qlen++] = 0x0C; /* QTYPE = PTR */
 	q[qlen++] = 0x00; q[qlen++] = 0x01; /* QCLASS = IN */
 
-	int fd = socket(AF_INET, SOCK_DGRAM, 0);
-	if (fd < 0)
-	{
-		if (verbose) LOG("dns: socket: %s\n", strerror(errno));
-		return;
-	}
-	if (sendto(fd, q, qlen, 0, (struct sockaddr *)&ns, sizeof(ns)) < 0) {
-		if (verbose) LOG("dns: sendto %s: %s\n", nsIp, strerror(errno));
-		close(fd);
-		return;
-	}
-
-	struct pollfd pfd;
-	pfd.fd = fd;
-	pfd.events = POLLIN;
-	int pr = poll(&pfd, 1, DNS_TIMEOUT_MS);
-	if (pr <= 0) {
-		if (verbose) LOG("dns: %s query to %s %s\n", ip_to_str(ip), nsIp,
-			pr == 0 ? "timed out" : strerror(errno));
-		close(fd);
-		return;
-	}
-
 	unsigned char resp[512];
-	ssize_t rlen = recv(fd, resp, sizeof(resp), 0);
-	close(fd);
+	ssize_t rlen = nm_dns_query(ip, q, qlen, resp, sizeof(resp));
+	if (rlen < 0)
+		return;
 	if (rlen < 12)
 	{
 		if (verbose) LOG("dns: %s recv too short (%zd bytes)\n", ip_to_str(ip), rlen);
@@ -2513,21 +2545,24 @@ typedef struct {
 	char name[DNS_NAME_MAX];
 } nm_dns_cache_t;
 
+static int g_dns_cache_count = 0;
+
 /* Resolves ip via nm_dns_reverse_lookup(), caching per unique ip so a host
  * with several open ports is only queried once. Returns "" (never NULL)
- * if unresolved. Caller must hold g_netscan_mutex (static cache). */
+ * if unresolved. The cache is emptied for every scan, so a name that could
+ * not be resolved is asked for again. Caller must hold g_netscan_mutex
+ * (static cache). */
 static const char *nm_dns_resolve_cached(uint32_t ip)
 {
 	static nm_dns_cache_t cache[NETSCAN_MAX_OPEN];
-	static int count = 0;
 
-	for (int i = 0; i < count; i++)
+	for (int i = 0; i < g_dns_cache_count; i++)
 		if (cache[i].ip == ip)
 			return cache[i].name;
-	if (count >= NETSCAN_MAX_OPEN)
+	if (g_dns_cache_count >= NETSCAN_MAX_OPEN)
 		return "";
 
-	nm_dns_cache_t *e = &cache[count++];
+	nm_dns_cache_t *e = &cache[g_dns_cache_count++];
 	e->ip = ip;
 	e->name[0] = '\0';
 	nm_dns_reverse_lookup(ip, e->name, sizeof(e->name));
@@ -2558,19 +2593,61 @@ static int nm_get_own_ipv4_addrs(uint32_t *outIps, int maxIps)
 	return count;
 }
 
-/* Core scan: probes every host in (network, broadcast) except this box's own
- * addresses against ports[], reverse-DNS-resolves whatever answered, writes
- * NETSCAN_PATH. Own addresses are skipped (see nm_get_own_ipv4_addrs()) so
- * this box never shows up as a discoverable network share of itself. Caller
- * must hold g_netscan_mutex - this function touches the static result/
- * DNS-cache buffers above and isn't safe to run concurrently with itself.
- * Silently does nothing if the host count is out of range (0 or >
- * NETSCAN_MAX_HOSTS, i.e. bigger than a /24). */
-static void nm_netscan_core(uint32_t network, uint32_t broadcast, const uint16_t *ports, int portCount)
+/* Collects the addresses to scan. Up to NETSCAN_MIN_PREFIX that is the whole
+ * network. Scanning anything larger would take too long, so there it is the
+ * part of that size around ip plus all hosts that are in the ARP table.
+ * Returns the number of addresses. */
+static int nm_collect_scan_hosts(uint32_t ip, int prefix, uint32_t *hosts, int maxHosts)
 {
-	uint32_t hostCount = (broadcast > network + 1) ? (broadcast - network - 1) : 0;
-	if (hostCount == 0 || hostCount > NETSCAN_MAX_HOSTS)
-		return;
+	uint32_t mask = ~0u << (32 - prefix);
+	uint32_t network = ip & mask;
+	uint32_t broadcast = network | ~mask;
+	uint32_t first = network + 1;
+	uint32_t last = broadcast - 1;
+	int count = 0;
+
+	if (prefix < NETSCAN_MIN_PREFIX) {
+		uint32_t nearMask = ~0u << (32 - NETSCAN_MIN_PREFIX);
+		uint32_t near = ip & nearMask;
+		if (near > first)
+			first = near;
+		if ((near | ~nearMask) < last)
+			last = near | ~nearMask;
+	}
+	for (uint32_t h = first; h <= last && count < maxHosts; h++)
+		hosts[count++] = h;
+	if (prefix >= NETSCAN_MIN_PREFIX)
+		return count;
+
+	FILE *f = fopen("/proc/net/arp", "r");
+	if (!f)
+		return count;
+	char line[256];
+	while (fgets(line, sizeof(line), f) && count < maxHosts) {
+		char addr[INET_ADDRSTRLEN];
+		unsigned int flags;
+		struct in_addr a;
+		if (sscanf(line, "%15s %*x %x", addr, &flags) != 2 || !(flags & 0x2) || inet_pton(AF_INET, addr, &a) != 1)
+			continue;   /* header or incomplete entry */
+		uint32_t h = ntohl(a.s_addr);
+		if (h > network && h < broadcast && (h < first || h > last))
+			hosts[count++] = h;
+	}
+	fclose(f);
+	return count;
+}
+
+/* Core scan: probes the hosts of the network (see nm_collect_scan_hosts())
+ * except this box's own addresses against ports[], reverse-DNS-resolves
+ * whatever answered, writes NETSCAN_PATH. Own addresses are skipped (see
+ * nm_get_own_ipv4_addrs()) so this box never shows up as a discoverable
+ * network share of itself. Caller must hold g_netscan_mutex - this function
+ * touches the static result/DNS-cache buffers above and isn't safe to run
+ * concurrently with itself. */
+static void nm_netscan_core(uint32_t ip, int prefix, const uint16_t *ports, int portCount)
+{
+	static uint32_t hosts[NETSCAN_MAX_HOSTS];
+	int hostCount = nm_collect_scan_hosts(ip, prefix, hosts, NETSCAN_MAX_HOSTS);
 
 	struct timespec scanStart;
 	clock_gettime(CLOCK_MONOTONIC, &scanStart);
@@ -2585,7 +2662,7 @@ static void nm_netscan_core(uint32_t network, uint32_t broadcast, const uint16_t
 	nm_scan_inflight_t inflight[NETSCAN_BATCH];
 	int inflightCount = 0;
 
-	uint32_t curHost = network + 1;
+	int curHost = 0;
 	int curPort = 0;
 	bool exhausted = false;
 
@@ -2603,17 +2680,17 @@ static void nm_netscan_core(uint32_t network, uint32_t broadcast, const uint16_t
 			uint32_t h = 0;
 			int pi = 0;
 			bool got = false;
-			while (curHost < broadcast) {
+			while (curHost < hostCount) {
 				bool isOwn = false;
 				for (int oi = 0; oi < ownIpCount; oi++) {
-					if (ownIps[oi] == curHost) { isOwn = true; break; }
+					if (ownIps[oi] == hosts[curHost]) { isOwn = true; break; }
 				}
 				if (isOwn || curPort >= portCount) {
 					curHost++;
 					curPort = 0;
 					continue;
 				}
-				h = curHost;
+				h = hosts[curHost];
 				pi = curPort;
 				curPort++;
 				got = true;
@@ -2731,27 +2808,20 @@ static void nm_netscan_core(uint32_t network, uint32_t broadcast, const uint16_t
 		}
 	}
 
-	static char buf[8192];
-	int off = 0;
-	off += snprintf(buf + off, sizeof(buf) - off, "{\n  \"scan\": [\n");
-	for (int i = 0; i < openCount && off < (int)sizeof(buf) - 100; i++) {
-		struct in_addr a;
-		a.s_addr = htonl(openResults[i].ip);
-		char ipbuf[INET_ADDRSTRLEN];
-		inet_ntop(AF_INET, &a, ipbuf, sizeof(ipbuf));
-		const char *hostname = nm_dns_resolve_cached(openResults[i].ip);
-		off += snprintf(buf + off, sizeof(buf) - off,
-			"%s    {\"address\": \"%s\", \"port\": %u, \"state\": \"open\", \"hostname\": \"%s\"}",
-			i == 0 ? "" : ",\n", ipbuf, openResults[i].port, hostname);
-	}
-	off += snprintf(buf + off, sizeof(buf) - off, "\n  ]\n}\n");
-
 	FILE *out = fopen(NETSCAN_TMP, "w");
 	if (!out) {
 		LOG("netscan: cannot write %s: %s\n", NETSCAN_TMP, strerror(errno));
 		return;
 	}
-	fputs(buf, out);
+	g_dns_cache_count = 0;
+	nm_load_nameservers();
+	fputs("{\n  \"scan\": [\n", out);
+	for (int i = 0; i < openCount; i++) {
+		const char *hostname = nm_dns_resolve_cached(openResults[i].ip);
+		fprintf(out, "%s    {\"address\": \"%s\", \"port\": %u, \"state\": \"open\", \"hostname\": \"%s\"}",
+			i == 0 ? "" : ",\n", ip_to_str(openResults[i].ip), openResults[i].port, hostname);
+	}
+	fputs("\n  ]\n}\n", out);
 	fclose(out);
 	rename(NETSCAN_TMP, NETSCAN_PATH);
 	if (verbose) {
@@ -2759,7 +2829,7 @@ static void nm_netscan_core(uint32_t network, uint32_t broadcast, const uint16_t
 		clock_gettime(CLOCK_MONOTONIC, &scanEnd);
 		long elapsedMs = (scanEnd.tv_sec - scanStart.tv_sec) * 1000 +
 			(scanEnd.tv_nsec - scanStart.tv_nsec) / 1000000L;
-		LOG("netscan: wrote %s (%d open of %u scanned) in %ldms "
+		LOG("netscan: wrote %s (%d open, %d hosts scanned) in %ldms "
 			"[socketFail=%d connectImmediateFail=%d connectRefused=%d pollTimeout=%d]\n",
 			NETSCAN_PATH, openCount, hostCount, elapsedMs,
 			stats.socketFail, stats.connectImmediateFail, stats.connectRefused,
@@ -2805,12 +2875,7 @@ static int doNetscan(const char *data)
 	if (portCount == 0)
 		return 1;
 
-	uint32_t base = ntohl(netAddr.s_addr);
-	uint32_t hostBits = 32 - (uint32_t)prefix;
-	uint32_t network = base & (~0u << hostBits);
-	uint32_t broadcast = network | ~(~0u << hostBits);
-
-	nm_netscan_core(network, broadcast, ports, portCount);
+	nm_netscan_core(ntohl(netAddr.s_addr), prefix, ports, portCount);
 	return 0;
 }
 
@@ -2852,8 +2917,8 @@ static int nm_get_ifindex_ipv4(unsigned int ifindex, uint32_t *outIp, int *outPr
  * nm_netscan_core() against that interface's subnet with fixed SMB/NFS
  * ports, sleeps 3s (lets ARP/routing settle a little further, catches
  * neighbors that were still INCOMPLETE on the first pass), and scans once
- * more. Ports are fixed (not caller-specified) since this runs unattended
- * with no caller to ask.
+ * more, except for networks larger than a /24. Ports are fixed (not
+ * caller-specified) since this runs unattended with no caller to ask.
  *
  * The "wait until ready" loop can block for as long as the box takes to
  * get an IP (DHCP still negotiating, cable unplugged, WiFi not yet
@@ -2916,20 +2981,18 @@ static void nm_run_autoscan(void)
 	if (!running)
 		return;
 
-	uint32_t hostBits = 32 - (uint32_t)prefix;
-	uint32_t network = ip & (~0u << hostBits);
-	uint32_t broadcast = network | ~(~0u << hostBits);
-
 	pthread_mutex_lock(&g_netscan_mutex);
-	nm_netscan_core(network, broadcast, ports, 2);
+	nm_netscan_core(ip, prefix, ports, 2);
 	pthread_mutex_unlock(&g_netscan_mutex);
 
+	if (prefix < 24)   /* takes long enough for everything to settle, don't block other scans */
+		return;
 	sleep(3);
 	if (!running)
 		return;
 
 	pthread_mutex_lock(&g_netscan_mutex);
-	nm_netscan_core(network, broadcast, ports, 2);
+	nm_netscan_core(ip, prefix, ports, 2);
 	pthread_mutex_unlock(&g_netscan_mutex);
 }
 
