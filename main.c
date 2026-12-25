@@ -48,6 +48,7 @@
 #include <sys/ioctl.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <netinet/icmp6.h>
 #include <net/if.h>
 #include <ifaddrs.h>
 #include <netdb.h>
@@ -190,8 +191,8 @@ static volatile sig_atomic_t running = 1;
 static pthread_t g_monitor_tid;
 static int g_stop_pipe[2] = {-1, -1};
 
-/* Serializes access to the netscan machinery's static scan/DNS-cache
- * buffers (see NETSCAN block below) between two independent callers that
+/* Serializes access to the netscan machinery's static buffers
+ * (see NETSCAN block below) between two independent callers that
  * run on different threads: CMD_NETSCAN (processMessage(), on a probe
  * thread) and nm_run_autoscan() (on its own thread, spawned once by
  * monitor_thread() at startup). */
@@ -2198,8 +2199,8 @@ static int doResolve(const char *host)
  * result to /var/run/netscan.
  *
  * Two callers, both serialized via g_netscan_mutex (see declaration
- * above) since they'd otherwise race on the static result/DNS-cache
- * buffers below:
+ * above) since they'd otherwise race on the static buffers
+ * below:
  *   - CMD_NETSCAN (processMessage() below) - caller-specified range/ports,
  *     runs on its own probe thread (see probeThread() in main.c), so it
  *     blocks only the requesting client for the scan's duration, same as
@@ -2214,6 +2215,9 @@ static int doResolve(const char *host)
  * caps the outgoing SYN rate so a full /24 doesn't look like a SYN flood
  * to the LAN's own router/switch - a full /24 across a handful of ports
  * finishes in low single-digit seconds even against an all-dead subnet.
+ *
+ * Hosts that answer to a multicast request are probed as well (see
+ * nm_discover()). This finds hosts by IPv6 and outside of the scanned range.
  *
  * Each unique open host is additionally reverse-DNS-resolved (PTR query).
  * This is a minimal hand-rolled UDP DNS client, not getnameinfo()/
@@ -2247,19 +2251,23 @@ static int doResolve(const char *host)
                                     * actually avoids that. */
 #define NETSCAN_TIMEOUT_MS  400   /* per slot, measured from its own dispatch time */
 #define NETSCAN_MAX_OPEN    256   /* result buffer cap */
+#define DISCOVER_MS         2000  /* how long to wait for answers to the multicast requests */
+#define DISCOVER_RESEND_MS  700
+#define DISCOVER_MAX_HOSTS  256
+#define DISCOVER_MAX_SOURCES 4    /* own IPv6 addresses used to send from */
+#define WSD_PORT            3702
+#define WSD_TIMEOUT_MS      500   /* per step when asking a host for its name */
 #define DNS_TIMEOUT_MS      300   /* per host, reverse PTR lookup */
 #define DNS_NAME_MAX        256
 #define NM_MAX_NAMESERVERS  3
+#define DNS_MAX_V6          8     /* IPv6 addresses taken from one answer */
 #define DNS_MAX_FAILURES    3     /* a nameserver is not asked again during a scan after this many timeouts in a row */
 
+/* IPv4 addresses are kept as IPv4-mapped IPv6 addresses, port is an index
+ * into the port list. */
 typedef struct {
-	uint32_t ip;   /* host order */
-	uint16_t port;
-} nm_scan_open_t;
-
-typedef struct {
-	uint32_t ip;   /* host order */
-	uint16_t port;
+	struct in6_addr addr;
+	int port;
 	int fd;
 	struct timespec deadline;
 } nm_scan_inflight_t;
@@ -2347,30 +2355,86 @@ static void nm_sanitize_hostname(char *s)
 	}
 }
 
+static bool nm_is_v4(const struct in6_addr *a)
+{
+	return IN6_IS_ADDR_V4MAPPED(a);
+}
+
+/* ip is in host order. */
+static struct in6_addr nm_map_v4(uint32_t ip)
+{
+	struct in6_addr a;
+	memset(&a, 0, sizeof(a));
+	a.s6_addr[10] = a.s6_addr[11] = 0xFF;
+	ip = htonl(ip);
+	memcpy(&a.s6_addr[12], &ip, 4);
+	return a;
+}
+
+static uint32_t nm_get_v4(const struct in6_addr *a)
+{
+	uint32_t ip;
+	memcpy(&ip, &a->s6_addr[12], 4);
+	return ntohl(ip);
+}
+
+/* Formats an address. Static buffer - only safe under g_netscan_mutex, same
+ * as the code that calls it. */
+static const char *nm_addr_to_str(const struct in6_addr *a)
+{
+	static char buf[INET6_ADDRSTRLEN];
+	if (nm_is_v4(a))
+		inet_ntop(AF_INET, &a->s6_addr[12], buf, sizeof(buf));
+	else
+		inet_ntop(AF_INET6, a, buf, sizeof(buf));
+	return buf;
+}
+
+/* Link-local addresses (fe80::/10, 169.254.0.0/16) can't be used for a mount
+ * that is meant to last. */
+static bool nm_is_usable(const struct in6_addr *a)
+{
+	if (nm_is_v4(a)) {
+		uint32_t ip = nm_get_v4(a);
+		return (ip >> 16) != 0xA9FE && (ip >> 24) != 127 && ip != 0 && (ip >> 28) < 0xE;
+	}
+	return !IN6_IS_ADDR_LINKLOCAL(a) && !IN6_IS_ADDR_LOOPBACK(a) && !IN6_IS_ADDR_UNSPECIFIED(a) && !IN6_IS_ADDR_MULTICAST(a);
+}
+
+static socklen_t nm_to_sockaddr(const struct in6_addr *a, uint16_t port, struct sockaddr_storage *ss)
+{
+	memset(ss, 0, sizeof(*ss));
+	if (nm_is_v4(a)) {
+		struct sockaddr_in *sin = (struct sockaddr_in *)ss;
+		sin->sin_family = AF_INET;
+		sin->sin_port = htons(port);
+		memcpy(&sin->sin_addr, &a->s6_addr[12], 4);
+		return sizeof(*sin);
+	}
+	struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)ss;
+	sin6->sin6_family = AF_INET6;
+	sin6->sin6_port = htons(port);
+	sin6->sin6_addr = *a;
+	return sizeof(*sin6);
+}
+
 /* RFC1918 addresses have no real public reverse delegation, yet many ISP
  * resolvers answer any unknown PTR query with a synthesized name instead of
  * NXDOMAIN - typically "<ip-with-dashes>.<something>.<isp-domain>", e.g.
  * "192-168-2-102.r.airtelkenya.com" for 192.168.2.102. Treat a PTR result
  * that literally embeds the queried IP (dotted octets, dash-joined, either
  * order) as such a catch-all rather than a real local hostname. */
-static int nm_looks_like_isp_wildcard(const char *name, uint32_t ip)
+static int nm_looks_like_isp_wildcard(const char *name, const struct in6_addr *addr)
 {
-	unsigned a = (ip >> 24) & 0xFF, b = (ip >> 16) & 0xFF, c = (ip >> 8) & 0xFF, d = ip & 0xFF;
+	const unsigned char *b = addr->s6_addr;
 	char forward[20], reversed[20];
-	snprintf(forward, sizeof(forward), "%u-%u-%u-%u", a, b, c, d);
-	snprintf(reversed, sizeof(reversed), "%u-%u-%u-%u", d, c, b, a);
+	if (!nm_is_v4(addr)) {   /* the last group is enough there */
+		snprintf(forward, sizeof(forward), "%x", b[14] << 8 | b[15]);
+		return strlen(forward) > 2 && strcasestr(name, forward) != NULL;
+	}
+	snprintf(forward, sizeof(forward), "%u-%u-%u-%u", b[12], b[13], b[14], b[15]);
+	snprintf(reversed, sizeof(reversed), "%u-%u-%u-%u", b[15], b[14], b[13], b[12]);
 	return strstr(name, forward) != NULL || strstr(name, reversed) != NULL;
-}
-
-/* Formats ip (host order) as dotted-quad for log messages. Static buffer -
- * only safe under g_netscan_mutex, same as the DNS code that calls it. */
-static const char *ip_to_str(uint32_t ip)
-{
-	static char buf[INET_ADDRSTRLEN];
-	struct in_addr a;
-	a.s_addr = htonl(ip);
-	inet_ntop(AF_INET, &a, buf, sizeof(buf));
-	return buf;
 }
 
 typedef struct {
@@ -2417,7 +2481,7 @@ static void nm_load_nameservers(void)
 
 /* Sends the query to the first nameserver that answers. Returns the length
  * of the response or -1. */
-static ssize_t nm_dns_query(uint32_t ip, const unsigned char *q, int qlen, unsigned char *resp, size_t respsz)
+static ssize_t nm_dns_query(const char *name, const unsigned char *q, int qlen, unsigned char *resp, size_t respsz)
 {
 	for (int i = 0; i < g_nameserver_count; i++) {
 		nm_nameserver_t *ns = &g_nameservers[i];
@@ -2444,153 +2508,397 @@ static ssize_t nm_dns_query(uint32_t ip, const unsigned char *q, int qlen, unsig
 			ns->failures = 0;
 			return rlen;
 		}
-		if (verbose) LOG("dns: %s query to %s %s\n", ip_to_str(ip), ns->ip,
+		if (verbose) LOG("dns: %s query to %s %s\n", name, ns->ip,
 			pr == 0 ? "timed out" : strerror(errno));
 		ns->failures++;
 	}
 	return -1;
 }
 
-/* Reverse-resolves ip (host order) to a hostname via a PTR query, bounded by
- * DNS_TIMEOUT_MS per nameserver. Leaves out[0] = '\0' on any failure. */
-static void nm_dns_reverse_lookup(uint32_t ip, char *out, size_t outsz)
+/* Appends the query for name (dot-separated) and sends it. Returns the length
+ * of a successful response or -1, *answers is the number of answers and *pos
+ * the offset of the first one. */
+static ssize_t nm_dns_ask(const char *name, uint16_t type, unsigned char *resp, size_t respsz, int *answers, int *pos)
 {
-	out[0] = '\0';
-
-	unsigned char q[300];
+	static unsigned short qid = 0;
+	unsigned char q[12 + DNS_NAME_MAX + 6];
 	int qlen = 0;
-	unsigned short qid = (unsigned short)(getpid() ^ (int)ip);
+
+	if (qid == 0)
+		qid = (unsigned short)getpid();
+	qid++;
 	q[qlen++] = qid >> 8; q[qlen++] = qid & 0xFF;
 	q[qlen++] = 0x01; q[qlen++] = 0x00; /* flags: recursion desired */
 	q[qlen++] = 0x00; q[qlen++] = 0x01; /* QDCOUNT = 1 */
-	q[qlen++] = 0x00; q[qlen++] = 0x00; /* ANCOUNT */
-	q[qlen++] = 0x00; q[qlen++] = 0x00; /* NSCOUNT */
-	q[qlen++] = 0x00; q[qlen++] = 0x00; /* ARCOUNT */
-
-	/* in-addr.arpa requires octets in reverse order (d.c.b.a for a.b.c.d) */
-	for (int i = 0; i <= 3; i++) {
-		unsigned char octet = (unsigned char)((ip >> (i * 8)) & 0xFF);
-		char lbl[4];
-		int llen = snprintf(lbl, sizeof(lbl), "%u", octet);
-		q[qlen++] = (unsigned char)llen;
-		memcpy(q + qlen, lbl, llen);
-		qlen += llen;
+	memset(q + qlen, 0, 6); qlen += 6;  /* ANCOUNT, NSCOUNT, ARCOUNT */
+	for (const char *p = name; *p; ) {
+		size_t len = strcspn(p, ".");
+		if (len == 0 || len > 63 || qlen + 1 + len > 12 + DNS_NAME_MAX)
+			return -1;
+		q[qlen++] = (unsigned char)len;
+		memcpy(q + qlen, p, len);
+		qlen += len;
+		p += len;
+		if (*p == '.')
+			p++;
 	}
-	q[qlen++] = 7; memcpy(q + qlen, "in-addr", 7); qlen += 7;
-	q[qlen++] = 4; memcpy(q + qlen, "arpa", 4); qlen += 4;
-	q[qlen++] = 0x00;           /* end of QNAME */
-	q[qlen++] = 0x00; q[qlen++] = 0x0C; /* QTYPE = PTR */
-	q[qlen++] = 0x00; q[qlen++] = 0x01; /* QCLASS = IN */
+	q[qlen++] = 0x00;                                       /* end of QNAME */
+	q[qlen++] = 0x00; q[qlen++] = (unsigned char)type;      /* QTYPE */
+	q[qlen++] = 0x00; q[qlen++] = 0x01;                     /* QCLASS = IN */
 
-	unsigned char resp[512];
-	ssize_t rlen = nm_dns_query(ip, q, qlen, resp, sizeof(resp));
-	if (rlen < 0)
-		return;
-	if (rlen < 12)
-	{
-		if (verbose) LOG("dns: %s recv too short (%zd bytes)\n", ip_to_str(ip), rlen);
-		return;
+	ssize_t rlen = nm_dns_query(name, q, qlen, resp, respsz);
+	if (rlen < 12) {
+		if (verbose && rlen >= 0) LOG("dns: %s recv too short (%zd bytes)\n", name, rlen);
+		return -1;
 	}
-
 	unsigned short rid = (unsigned short)((resp[0] << 8) | resp[1]);
 	int rcode = resp[3] & 0x0F;
-	int ancount = (resp[6] << 8) | resp[7];
-	if (rid != qid || rcode != 0 || ancount == 0)
-	{
-		if (verbose) LOG("dns: %s qid=%s rcode=%d ancount=%d\n", ip_to_str(ip),
-			rid != qid ? "mismatch" : "ok", rcode, ancount);
-		return;
+	*answers = (resp[6] << 8) | resp[7];
+	if (rid != qid || rcode != 0 || *answers == 0) {
+		if (verbose) LOG("dns: %s qid=%s rcode=%d ancount=%d\n", name,
+			rid != qid ? "mismatch" : "ok", rcode, *answers);
+		return -1;
 	}
-
 	char skip[DNS_NAME_MAX];
-	int pos = 12;
-	int n = nm_dns_read_name(resp, (int)rlen, pos, skip, sizeof(skip));
+	int n = nm_dns_read_name(resp, (int)rlen, 12, skip, sizeof(skip));
 	if (n < 0)
-		return;
-	pos += n + 4; /* + QTYPE/QCLASS */
+		return -1;
+	*pos = 12 + n + 4; /* + QTYPE/QCLASS */
+	return rlen;
+}
 
-	for (int i = 0; i < ancount && pos < (int)rlen; i++) {
-		int rn = nm_dns_read_name(resp, (int)rlen, pos, skip, sizeof(skip));
-		if (rn < 0)
-			return;
-		pos += rn;
-		if (pos + 10 > (int)rlen)
-			return;
-		int type = (resp[pos] << 8) | resp[pos + 1];
-		int rdlen = (resp[pos + 8] << 8) | resp[pos + 9];
-		pos += 10;
-		if (pos + rdlen > (int)rlen)
-			return;
-		if (type == 12) { /* PTR */
-			char name[DNS_NAME_MAX];
-			int nn = nm_dns_read_name(resp, (int)rlen, pos, name, sizeof(name));
-			if (nn > 0 && nm_looks_like_isp_wildcard(name, ip)) {
-				if (verbose) LOG("dns: %s PTR '%s' looks like ISP wildcard, discarding\n", ip_to_str(ip), name);
-			} else if (nn > 0) {
-				nm_sanitize_hostname(name);
-				strncpy(out, name, outsz - 1);
-				out[outsz - 1] = '\0';
-				if (verbose) LOG("dns: %s -> '%s'\n", ip_to_str(ip), out);
-			} else if (verbose) {
-				LOG("dns: %s PTR record present but name parse failed\n", ip_to_str(ip));
-			}
-			return;
+/* Moves *pos behind the next answer. Returns its type or -1, *data is the
+ * offset of its data and *len the length of that. */
+static int nm_dns_next_answer(const unsigned char *resp, int rlen, int *pos, int *data, int *len)
+{
+	char skip[DNS_NAME_MAX];
+	int n = *pos < rlen ? nm_dns_read_name(resp, rlen, *pos, skip, sizeof(skip)) : -1;
+	if (n < 0 || *pos + n + 10 > rlen)
+		return -1;
+	*pos += n;
+	int type = (resp[*pos] << 8) | resp[*pos + 1];
+	*len = (resp[*pos + 8] << 8) | resp[*pos + 9];
+	*data = *pos + 10;
+	*pos = *data + *len;
+	return *pos <= rlen ? type : -1;
+}
+
+/* Reverse-resolves an address to a hostname via a PTR query. Leaves
+ * out[0] = '\0' on any failure. */
+static void nm_dns_reverse_lookup(const struct in6_addr *addr, char *out, size_t outsz)
+{
+	const unsigned char *b = addr->s6_addr;
+	unsigned char resp[512];
+	char query[80];
+	int answers, pos, data, len, type, n = 0;
+
+	out[0] = '\0';
+	if (nm_is_v4(addr)) {
+		snprintf(query, sizeof(query), "%u.%u.%u.%u.in-addr.arpa", b[15], b[14], b[13], b[12]);
+	} else {
+		for (int i = 15; i >= 0; i--)
+			n += snprintf(query + n, sizeof(query) - n, "%x.%x.", b[i] & 0xF, b[i] >> 4);
+		snprintf(query + n, sizeof(query) - n, "ip6.arpa");
+	}
+	ssize_t rlen = nm_dns_ask(query, 12, resp, sizeof(resp), &answers, &pos);
+	while (rlen > 0 && answers-- > 0 && (type = nm_dns_next_answer(resp, (int)rlen, &pos, &data, &len)) >= 0) {
+		if (type != 12)
+			continue;
+		char name[DNS_NAME_MAX];
+		int nn = nm_dns_read_name(resp, (int)rlen, data, name, sizeof(name));
+		if (nn > 0 && nm_looks_like_isp_wildcard(name, addr)) {
+			if (verbose) LOG("dns: %s PTR '%s' looks like ISP wildcard, discarding\n", query, name);
+		} else if (nn > 0) {
+			nm_sanitize_hostname(name);
+			snprintf(out, outsz, "%s", name);
+			if (verbose) LOG("dns: %s -> '%s'\n", query, out);
+		} else if (verbose) {
+			LOG("dns: %s PTR record present but name parse failed\n", query);
 		}
-		pos += rdlen;
+		return;
 	}
 }
 
-typedef struct {
-	uint32_t ip;
-	char name[DNS_NAME_MAX];
-} nm_dns_cache_t;
-
-static int g_dns_cache_count = 0;
-
-/* Resolves ip via nm_dns_reverse_lookup(), caching per unique ip so a host
- * with several open ports is only queried once. Returns "" (never NULL)
- * if unresolved. The cache is emptied for every scan, so a name that could
- * not be resolved is asked for again. Caller must hold g_netscan_mutex
- * (static cache). */
-static const char *nm_dns_resolve_cached(uint32_t ip)
+/* Asks for the IPv6 addresses of a name. Returns the number of addresses. */
+static int nm_dns_lookup_v6(const char *name, struct in6_addr *out, int max)
 {
-	static nm_dns_cache_t cache[NETSCAN_MAX_OPEN];
-
-	for (int i = 0; i < g_dns_cache_count; i++)
-		if (cache[i].ip == ip)
-			return cache[i].name;
-	if (g_dns_cache_count >= NETSCAN_MAX_OPEN)
-		return "";
-
-	nm_dns_cache_t *e = &cache[g_dns_cache_count++];
-	e->ip = ip;
-	e->name[0] = '\0';
-	nm_dns_reverse_lookup(ip, e->name, sizeof(e->name));
-	return e->name;
+	unsigned char resp[1024];
+	int answers, pos, data, len, type, count = 0;
+	ssize_t rlen = nm_dns_ask(name, 28, resp, sizeof(resp), &answers, &pos);
+	while (rlen > 0 && answers-- > 0 && count < max && (type = nm_dns_next_answer(resp, (int)rlen, &pos, &data, &len)) >= 0) {
+		if (type != 28 || len != 16)
+			continue;
+		memcpy(&out[count], resp + data, 16);
+		if (nm_is_usable(&out[count]))
+			count++;
+	}
+	return count;
 }
 
-#define NM_MAX_OWN_IPS 16
+#define NM_MAX_OWN_ADDRS 32
 
-/* Fills outIps[] (host order) with every non-loopback IPv4 address currently
- * assigned to this box, across all interfaces - a box can have more than one
- * (LAN + WiFi, an alias, ...), so a single caller-supplied address isn't
- * enough to reliably exclude ourselves from a scan. Returns the count
- * written (capped at maxIps). */
-static int nm_get_own_ipv4_addrs(uint32_t *outIps, int maxIps)
+/* Fills out[] with every address currently assigned to this box, across all
+ * interfaces - a box can have more than one (LAN + WiFi, an alias, ...), so a
+ * single caller-supplied address isn't enough to reliably exclude ourselves
+ * from a scan. Returns the count written (capped at max). */
+static int nm_get_own_addrs(struct in6_addr *out, int max)
 {
 	struct ifaddrs *ifaddr = NULL;
 	if (getifaddrs(&ifaddr) != 0)
 		return 0;
 	int count = 0;
-	for (struct ifaddrs *ifa = ifaddr; ifa && count < maxIps; ifa = ifa->ifa_next) {
-		if (!ifa->ifa_addr || (ifa->ifa_flags & IFF_LOOPBACK))
+	for (struct ifaddrs *ifa = ifaddr; ifa && count < max; ifa = ifa->ifa_next) {
+		if (!ifa->ifa_addr)
 			continue;
-		if (ifa->ifa_addr->sa_family != AF_INET)
-			continue;
-		outIps[count++] = ntohl(((struct sockaddr_in *)ifa->ifa_addr)->sin_addr.s_addr);
+		if (ifa->ifa_addr->sa_family == AF_INET)
+			out[count++] = nm_map_v4(ntohl(((struct sockaddr_in *)ifa->ifa_addr)->sin_addr.s_addr));
+		else if (ifa->ifa_addr->sa_family == AF_INET6)
+			out[count++] = ((struct sockaddr_in6 *)ifa->ifa_addr)->sin6_addr;
 	}
 	freeifaddrs(ifaddr);
 	return count;
+}
+
+/* ============================================================
+ * Multicast discovery. Works for networks of any size, including the /64 of
+ * IPv6 that can't be scanned:
+ *   - WS-Discovery is answered by Windows, wsdd/wsdd2 on Linux and most NAS.
+ *     The type of the device is not evaluated, the port check decides.
+ *   - An ICMPv6 echo request to all nodes makes the neighbors known. They
+ *     answer with an address of the same scope as the one asked from, so it
+ *     is sent from our unique local and global addresses.
+ * ============================================================ */
+
+typedef struct {
+	struct in6_addr addr;
+	char uuid[64];    /* endpoint address of WS-Discovery, "" if unknown */
+	char xaddr[160];  /* URL of its metadata, "" if unknown */
+} nm_found_t;
+
+/* Copies the text between the end of the tag that follows after and ends in
+ * tag, and the next '<'. Good enough for the few fields needed here. */
+static void nm_xml_text(const char *xml, const char *after, const char *tag, char *out, size_t outsz)
+{
+	out[0] = '\0';
+	const char *p = after ? strstr(xml, after) : xml;
+	if (p)
+		p = strstr(p, tag);
+	if (!p)
+		return;
+	p += strlen(tag);
+	while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')
+		p++;
+	size_t len = strcspn(p, "< \t\r\n");
+	if (len >= outsz)
+		return;
+	memcpy(out, p, len);
+	out[len] = '\0';
+}
+
+/* wsdd2 looks for the literal prefix "wsa:", so don't change it. */
+static int nm_wsd_message(char *out, size_t outsz, const char *to, const char *action, const char *header, const char *body)
+{
+	char uuid[37] = "00000000-0000-4000-8000-000000000000";
+	FILE *f = fopen("/proc/sys/kernel/random/uuid", "r");
+	if (f) {
+		if (fscanf(f, "%36s", uuid) != 1)
+			uuid[0] = '0';
+		fclose(f);
+	}
+	return snprintf(out, outsz,
+		"<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+		"<soap:Envelope xmlns:soap=\"http://www.w3.org/2003/05/soap-envelope\""
+		" xmlns:wsa=\"http://schemas.xmlsoap.org/ws/2004/08/addressing\""
+		" xmlns:wsd=\"http://schemas.xmlsoap.org/ws/2005/04/discovery\""
+		" xmlns:wsdp=\"http://schemas.xmlsoap.org/ws/2006/02/devprof\">"
+		"<soap:Header><wsa:To>%s</wsa:To><wsa:Action>%s</wsa:Action>"
+		"<wsa:MessageID>urn:uuid:%s</wsa:MessageID>%s</soap:Header>"
+		"<soap:Body>%s</soap:Body></soap:Envelope>", to, action, uuid, header, body);
+}
+
+static nm_found_t *nm_add_found(nm_found_t *found, int *count, const struct in6_addr *addr)
+{
+	for (int i = 0; i < *count; i++)
+		if (IN6_ARE_ADDR_EQUAL(&found[i].addr, addr))
+			return &found[i];
+	if (*count >= DISCOVER_MAX_HOSTS || !nm_is_usable(addr))
+		return NULL;
+	nm_found_t *e = &found[(*count)++];
+	memset(e, 0, sizeof(*e));
+	e->addr = *addr;
+	return e;
+}
+
+/* Sends the multicast requests on the interface that owns ip (host order) and
+ * collects the answers. Returns the number of entries in found[]. */
+static int nm_discover(uint32_t ip, nm_found_t *found)
+{
+	struct pollfd pfds[1 + 2 * DISCOVER_MAX_SOURCES];
+	bool isIcmp[1 + 2 * DISCOVER_MAX_SOURCES];
+	int n = 0, count = 0;
+	char ifname[IFNAMSIZ] = {0};
+	struct ifaddrs *ifaddr = NULL;
+
+	if (getifaddrs(&ifaddr) != 0)
+		return 0;
+	for (struct ifaddrs *ifa = ifaddr; ifa; ifa = ifa->ifa_next)
+		if (ifa->ifa_addr && ifa->ifa_addr->sa_family == AF_INET && ntohl(((struct sockaddr_in *)ifa->ifa_addr)->sin_addr.s_addr) == ip)
+			snprintf(ifname, sizeof(ifname), "%.*s", IFNAMSIZ - 1, ifa->ifa_name);
+	unsigned int ifindex = ifname[0] ? if_nametoindex(ifname) : 0;
+	if (ifindex == 0) {
+		freeifaddrs(ifaddr);
+		return 0;
+	}
+
+	int fd = socket(AF_INET, SOCK_DGRAM, 0);
+	if (fd >= 0) {
+		struct in_addr src = { .s_addr = htonl(ip) };
+		setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &src, sizeof(src));
+		pfds[n] = (struct pollfd){ .fd = fd, .events = POLLIN };
+		isIcmp[n++] = false;
+	}
+	for (struct ifaddrs *ifa = ifaddr; ifa && n + 2 <= (int)(sizeof(pfds) / sizeof(pfds[0])); ifa = ifa->ifa_next) {
+		if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET6 || strcmp(ifa->ifa_name, ifname) != 0)
+			continue;
+		struct sockaddr_in6 src = *(struct sockaddr_in6 *)ifa->ifa_addr;
+		if (!nm_is_usable(&src.sin6_addr))
+			continue;
+		for (int icmp = 0; icmp <= 1; icmp++) {
+			fd = icmp ? socket(AF_INET6, SOCK_RAW, IPPROTO_ICMPV6) : socket(AF_INET6, SOCK_DGRAM, 0);
+			if (fd < 0)
+				continue;
+			setsockopt(fd, IPPROTO_IPV6, IPV6_MULTICAST_IF, &ifindex, sizeof(ifindex));
+			if (icmp) {
+				struct icmp6_filter filter;
+				ICMP6_FILTER_SETBLOCKALL(&filter);
+				ICMP6_FILTER_SETPASS(ICMP6_ECHO_REPLY, &filter);
+				setsockopt(fd, IPPROTO_ICMPV6, ICMP6_FILTER, &filter, sizeof(filter));
+			}
+			if (bind(fd, (struct sockaddr *)&src, sizeof(src)) < 0) {   /* e.g. still tentative */
+				close(fd);
+				continue;
+			}
+			pfds[n] = (struct pollfd){ .fd = fd, .events = POLLIN };
+			isIcmp[n++] = icmp;
+		}
+	}
+	freeifaddrs(ifaddr);
+
+	struct sockaddr_in dst4 = { .sin_family = AF_INET, .sin_port = htons(WSD_PORT) };
+	struct sockaddr_in6 dst6 = { .sin6_family = AF_INET6, .sin6_port = htons(WSD_PORT), .sin6_scope_id = ifindex };
+	struct sockaddr_in6 all6 = { .sin6_family = AF_INET6, .sin6_scope_id = ifindex };
+	inet_pton(AF_INET, "239.255.255.250", &dst4.sin_addr);
+	inet_pton(AF_INET6, "ff02::c", &dst6.sin6_addr);
+	inet_pton(AF_INET6, "ff02::1", &all6.sin6_addr);
+	uint16_t echoId = htons((uint16_t)getpid());
+	char probe[1024];
+	/* wsdd 1.x only answers if there is a type */
+	int probeLen = nm_wsd_message(probe, sizeof(probe), "urn:schemas-xmlsoap-org:ws:2005:04:discovery",
+		"http://schemas.xmlsoap.org/ws/2005/04/discovery/Probe", "", "<wsd:Probe><wsd:Types>wsdp:Device</wsd:Types></wsd:Probe>");
+
+	struct timespec start, now;
+	clock_gettime(CLOCK_MONOTONIC, &start);
+	for (int round = 0; round < 2; round++) {
+		for (int i = 0; i < n; i++) {
+			struct sockaddr_storage own;
+			socklen_t len = sizeof(own);
+			if (getsockname(pfds[i].fd, (struct sockaddr *)&own, &len) < 0)
+				continue;
+			if (isIcmp[i]) {
+				struct icmp6_hdr echo;
+				memset(&echo, 0, sizeof(echo));
+				echo.icmp6_type = ICMP6_ECHO_REQUEST;   /* the kernel fills in the checksum */
+				echo.icmp6_id = echoId;
+				echo.icmp6_seq = htons(round);
+				sendto(pfds[i].fd, &echo, sizeof(echo), 0, (struct sockaddr *)&all6, sizeof(all6));
+			} else if (own.ss_family == AF_INET6) {
+				sendto(pfds[i].fd, probe, probeLen, 0, (struct sockaddr *)&dst6, sizeof(dst6));
+			} else {
+				sendto(pfds[i].fd, probe, probeLen, 0, (struct sockaddr *)&dst4, sizeof(dst4));
+			}
+		}
+		struct timespec end = nm_ts_add_ms(start, round == 0 ? DISCOVER_RESEND_MS : DISCOVER_MS);
+		while (clock_gettime(CLOCK_MONOTONIC, &now) == 0 && nm_ts_cmp(now, end) < 0) {
+			long ms = (end.tv_sec - now.tv_sec) * 1000 + (end.tv_nsec - now.tv_nsec) / 1000000L + 1;
+			if (poll(pfds, n, (int)ms) <= 0)
+				continue;
+			for (int i = 0; i < n; i++) {
+				if (!(pfds[i].revents & POLLIN))
+					continue;
+				static char buf[8192];
+				struct sockaddr_storage from;
+				socklen_t len = sizeof(from);
+				ssize_t got = recvfrom(pfds[i].fd, buf, sizeof(buf) - 1, 0, (struct sockaddr *)&from, &len);
+				if (got <= 0)
+					continue;
+				buf[got] = '\0';
+				struct in6_addr addr = from.ss_family == AF_INET6 ? ((struct sockaddr_in6 *)&from)->sin6_addr
+					: nm_map_v4(ntohl(((struct sockaddr_in *)&from)->sin_addr.s_addr));
+				if (isIcmp[i]) {
+					if (got >= (ssize_t)sizeof(struct icmp6_hdr) && ((struct icmp6_hdr *)buf)->icmp6_id == echoId)
+						nm_add_found(found, &count, &addr);
+				} else if (strstr(buf, "ProbeMatches")) {
+					nm_found_t *e = nm_add_found(found, &count, &addr);
+					if (e) {
+						nm_xml_text(buf, "EndpointReference>", "Address>", e->uuid, sizeof(e->uuid));
+						nm_xml_text(buf, NULL, "XAddrs>", e->xaddr, sizeof(e->xaddr));
+					}
+				}
+			}
+		}
+	}
+	for (int i = 0; i < n; i++)
+		close(pfds[i].fd);
+	return count;
+}
+
+/* Asks a host found by WS-Discovery for its name. Only the port and the path
+ * of the URL are used, the connection always goes to the host that answered. */
+static void nm_wsd_get_name(const nm_found_t *f, char *out, size_t outsz)
+{
+	char authority[80], path[100];
+	int port = 80;
+
+	out[0] = '\0';
+	if (sscanf(f->xaddr, "http://%79[^/]%99s", authority, path) != 2)
+		return;
+	char *colon = strrchr(authority, ':');
+	if (colon && strchr(colon, ']') == NULL)
+		port = atoi(colon + 1);
+	if (port <= 0 || port > 65535)
+		return;
+
+	struct sockaddr_storage ss;
+	socklen_t len = nm_to_sockaddr(&f->addr, (uint16_t)port, &ss);
+	int fd = socket(ss.ss_family, SOCK_STREAM, 0);
+	if (fd < 0)
+		return;
+	struct timeval tv = { WSD_TIMEOUT_MS / 1000, (WSD_TIMEOUT_MS % 1000) * 1000 };
+	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));   /* also limits connect() */
+	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+	char body[1400], request[1800];
+	static char resp[16384];
+	int bodyLen = nm_wsd_message(body, sizeof(body), f->uuid, "http://schemas.xmlsoap.org/ws/2004/09/transfer/Get",
+		"<wsa:ReplyTo><wsa:Address>http://schemas.xmlsoap.org/ws/2004/08/addressing/role/anonymous</wsa:Address></wsa:ReplyTo>", "");
+	int reqLen = snprintf(request, sizeof(request), "POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/soap+xml\r\n"
+		"User-Agent: wsd\r\nConnection: close\r\nContent-Length: %d\r\n\r\n%s", path, authority, bodyLen, body);
+	size_t used = 0;
+	if (reqLen < (int)sizeof(request) && connect(fd, (struct sockaddr *)&ss, len) == 0 && send(fd, request, reqLen, MSG_NOSIGNAL) == reqLen) {
+		ssize_t got;
+		while (used < sizeof(resp) - 1 && (got = recv(fd, resp + used, sizeof(resp) - 1 - used, 0)) > 0) {
+			used += got;
+			resp[used] = '\0';
+			if (strstr(resp, "Envelope>"))   /* the closing tag, the opening one has attributes */
+				break;
+		}
+	}
+	close(fd);
+	if (used == 0)
+		return;
+	nm_xml_text(resp, NULL, ":Computer>", out, outsz);   /* "NAME/Workgroup:X" or "NAME\Domain:X" */
+	out[strcspn(out, "/\\")] = '\0';
+	nm_sanitize_hostname(out);
 }
 
 /* Collects the addresses to scan. Up to NETSCAN_MIN_PREFIX that is the whole
@@ -2637,27 +2945,147 @@ static int nm_collect_scan_hosts(uint32_t ip, int prefix, uint32_t *hosts, int m
 	return count;
 }
 
-/* Core scan: probes the hosts of the network (see nm_collect_scan_hosts())
- * except this box's own addresses against ports[], reverse-DNS-resolves
- * whatever answered, writes NETSCAN_PATH. Own addresses are skipped (see
- * nm_get_own_ipv4_addrs()) so this box never shows up as a discoverable
- * network share of itself. Caller must hold g_netscan_mutex - this function
- * touches the static result/DNS-cache buffers above and isn't safe to run
- * concurrently with itself. */
-static void nm_netscan_core(uint32_t ip, int prefix, const uint16_t *ports, int portCount)
+/* A host address with at least one open port. */
+typedef struct {
+	struct in6_addr addr;
+	unsigned int ports;       /* bit mask of the open ports */
+	unsigned char mac[6];
+	bool hasMac;
+	const nm_found_t *found;  /* what the discovery knows about it, or NULL */
+	int device;               /* index of the IPv4 address of the same device, or -1 */
+	char name[DNS_NAME_MAX];
+} nm_scan_host_t;
+
+/* Fills in the MAC addresses from the neighbor tables of the kernel. */
+static void nm_read_macs(nm_scan_host_t *hosts, int count)
 {
-	static uint32_t hosts[NETSCAN_MAX_HOSTS];
-	int hostCount = nm_collect_scan_hosts(ip, prefix, hosts, NETSCAN_MAX_HOSTS);
+	int fd = socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE);
+	if (fd < 0)
+		return;
+	struct timeval tv = { 1, 0 };
+	setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	struct { struct nlmsghdr nh; struct ndmsg nd; } req;
+	memset(&req, 0, sizeof(req));
+	req.nh.nlmsg_len = NLMSG_LENGTH(sizeof(struct ndmsg));
+	req.nh.nlmsg_type = RTM_GETNEIGH;
+	req.nh.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+	req.nd.ndm_family = AF_UNSPEC;
+	bool done = send(fd, &req, req.nh.nlmsg_len, 0) < 0;
+	static char buf[32768] __attribute__((aligned(NLMSG_ALIGNTO)));
+	while (!done) {
+		ssize_t got = recv(fd, buf, sizeof(buf), 0);
+		if (got <= 0)
+			break;
+		int len = (int)got;
+		for (struct nlmsghdr *nh = (struct nlmsghdr *)buf; NLMSG_OK(nh, len); nh = NLMSG_NEXT(nh, len)) {
+			if (nh->nlmsg_type == NLMSG_DONE || nh->nlmsg_type == NLMSG_ERROR) {
+				done = true;
+				break;
+			}
+			if (nh->nlmsg_type != RTM_NEWNEIGH)
+				continue;
+			struct ndmsg *nd = NLMSG_DATA(nh);
+			struct in6_addr addr;
+			const unsigned char *mac = NULL;
+			bool hasAddr = false;
+			int alen = nh->nlmsg_len - NLMSG_LENGTH(sizeof(*nd));
+			for (struct rtattr *a = (struct rtattr *)((char *)nd + NLMSG_ALIGN(sizeof(*nd))); RTA_OK(a, alen); a = RTA_NEXT(a, alen)) {
+				if (a->rta_type == NDA_LLADDR && RTA_PAYLOAD(a) == 6) {
+					mac = RTA_DATA(a);
+				} else if (a->rta_type == NDA_DST && nd->ndm_family == AF_INET && RTA_PAYLOAD(a) == 4) {
+					uint32_t ip;
+					memcpy(&ip, RTA_DATA(a), 4);
+					addr = nm_map_v4(ntohl(ip));
+					hasAddr = true;
+				} else if (a->rta_type == NDA_DST && nd->ndm_family == AF_INET6 && RTA_PAYLOAD(a) == 16) {
+					memcpy(&addr, RTA_DATA(a), 16);
+					hasAddr = true;
+				}
+			}
+			for (int i = 0; mac && hasAddr && i < count; i++) {
+				if (IN6_ARE_ADDR_EQUAL(&hosts[i].addr, &addr)) {
+					memcpy(hosts[i].mac, mac, 6);
+					hosts[i].hasMac = true;
+				}
+			}
+		}
+	}
+	close(fd);
+}
 
-	struct timespec scanStart;
-	clock_gettime(CLOCK_MONOTONIC, &scanStart);
+static bool nm_same_identity(const nm_scan_host_t *a, const nm_scan_host_t *b)
+{
+	if (a->found && b->found && a->found->uuid[0] && strcmp(a->found->uuid, b->found->uuid) == 0)
+		return true;
+	return a->name[0] && strcasecmp(a->name, b->name) == 0;
+}
 
-	uint32_t ownIps[NM_MAX_OWN_IPS];
-	int ownIpCount = nm_get_own_ipv4_addrs(ownIps, NM_MAX_OWN_IPS);
+/* Finds the IPv4 address of the device that owns the IPv6 address v6. The MAC
+ * address decides. If it is unknown, or belongs to several IPv4 addresses, the
+ * WS-Discovery id or the name has to match as well: listing a device twice is
+ * better than hiding one. */
+static int nm_find_v4_host(const nm_scan_host_t *hosts, int count, const nm_scan_host_t *v6)
+{
+	int sameMac = 0, byMac = -1, byIdentity = -1;
+	for (int i = 0; i < count; i++) {
+		const nm_scan_host_t *h = &hosts[i];
+		if (!nm_is_v4(&h->addr))
+			continue;
+		bool macKnown = h->hasMac && v6->hasMac;
+		if (macKnown && memcmp(h->mac, v6->mac, 6) != 0)
+			continue;
+		if (macKnown) {
+			sameMac++;
+			byMac = i;
+		}
+		if (byIdentity < 0 && nm_same_identity(h, v6))
+			byIdentity = i;
+	}
+	return sameMac == 1 ? byMac : byIdentity;
+}
 
-	static nm_scan_open_t openResults[NETSCAN_MAX_OPEN];
-	int openCount = 0;
-	nm_scan_stats_t stats = {0};
+/* Unique local addresses stay the same when the provider assigns a new
+ * prefix, those made from the MAC address when the privacy address changes. */
+static int nm_rank_v6(const struct in6_addr *a)
+{
+	return ((a->s6_addr[0] & 0xFE) == 0xFC ? 2 : 0) + (a->s6_addr[11] == 0xFF && a->s6_addr[12] == 0xFE ? 1 : 0);
+}
+
+/* Best IPv6 address of a device with this port open, or -1. device is the
+ * index of its IPv4 address. */
+static int nm_best_v6(const nm_scan_host_t *hosts, int count, int device, int port)
+{
+	int best = -1;
+	for (int i = 0; i < count; i++)
+		if (hosts[i].device == device && !nm_is_v4(&hosts[i].addr) && (hosts[i].ports & (1u << port)) &&
+		    (best < 0 || nm_rank_v6(&hosts[i].addr) > nm_rank_v6(&hosts[best].addr)))
+			best = i;
+	return best;
+}
+
+/* Adds an open port to the list of hosts. */
+static void nm_add_open(nm_scan_host_t *open, int *count, const struct in6_addr *addr, int port)
+{
+	int i = 0;
+	while (i < *count && !IN6_ARE_ADDR_EQUAL(&open[i].addr, addr))
+		i++;
+	if (i == NETSCAN_MAX_OPEN)
+		return;
+	if (i == *count) {
+		memset(&open[i], 0, sizeof(open[i]));
+		open[i].addr = *addr;
+		open[i].device = -1;
+		(*count)++;
+	}
+	open[i].ports |= 1u << port;
+}
+
+/* Tries to connect to ports[] of all hosts[] and adds the open ones to open[]. */
+static void nm_connect_scan(const struct in6_addr *hosts, int hostCount, const uint16_t *ports, int portCount,
+	nm_scan_host_t *open, int *count, nm_scan_stats_t *stats)
+{
+	struct in6_addr ownAddrs[NM_MAX_OWN_ADDRS];
+	int ownAddrCount = nm_get_own_addrs(ownAddrs, NM_MAX_OWN_ADDRS);
 
 	nm_scan_inflight_t inflight[NETSCAN_BATCH];
 	int inflightCount = 0;
@@ -2677,20 +3105,20 @@ static void nm_netscan_core(uint32_t ip, int prefix, const uint16_t *ports, int 
 		 * sooner than NETSCAN_DISPATCH_US after the previous one, and only
 		 * while there's concurrency headroom. */
 		if (!exhausted && inflightCount < NETSCAN_BATCH && nm_ts_cmp(now, nextDispatch) >= 0) {
-			uint32_t h = 0;
+			const struct in6_addr *h = NULL;
 			int pi = 0;
 			bool got = false;
 			while (curHost < hostCount) {
 				bool isOwn = false;
-				for (int oi = 0; oi < ownIpCount; oi++) {
-					if (ownIps[oi] == hosts[curHost]) { isOwn = true; break; }
+				for (int oi = 0; oi < ownAddrCount; oi++) {
+					if (IN6_ARE_ADDR_EQUAL(&ownAddrs[oi], &hosts[curHost])) { isOwn = true; break; }
 				}
 				if (isOwn || curPort >= portCount) {
 					curHost++;
 					curPort = 0;
 					continue;
 				}
-				h = hosts[curHost];
+				h = &hosts[curHost];
 				pi = curPort;
 				curPort++;
 				got = true;
@@ -2699,35 +3127,27 @@ static void nm_netscan_core(uint32_t ip, int prefix, const uint16_t *ports, int 
 			if (!got) {
 				exhausted = true;
 			} else {
-				int fd = socket(AF_INET, SOCK_STREAM, 0);
+				struct sockaddr_storage dst;
+				socklen_t dstLen = nm_to_sockaddr(h, ports[pi], &dst);
+				int fd = socket(dst.ss_family, SOCK_STREAM, 0);
 				if (fd < 0) {
-					stats.socketFail++;
+					stats->socketFail++;
 				} else {
 					int flags = fcntl(fd, F_GETFL, 0);
 					fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 
-					struct sockaddr_in dst;
-					memset(&dst, 0, sizeof(dst));
-					dst.sin_family = AF_INET;
-					dst.sin_port = htons(ports[pi]);
-					dst.sin_addr.s_addr = htonl(h);
-
-					int cr = connect(fd, (struct sockaddr *)&dst, sizeof(dst));
+					int cr = connect(fd, (struct sockaddr *)&dst, dstLen);
 					if (cr == 0) {
 						/* connected instantly (rare, e.g. same box) */
-						if (openCount < NETSCAN_MAX_OPEN) {
-							openResults[openCount].ip = h;
-							openResults[openCount].port = ports[pi];
-							openCount++;
-						}
+						nm_add_open(open, count, h, pi);
 						close(fd);
 					} else if (errno != EINPROGRESS) {
-						stats.connectImmediateFail++;
+						stats->connectImmediateFail++;
 						close(fd);
 					} else {
 						nm_scan_inflight_t *slot = &inflight[inflightCount++];
-						slot->ip = h;
-						slot->port = ports[pi];
+						slot->addr = *h;
+						slot->port = pi;
 						slot->fd = fd;
 						slot->deadline = nm_ts_add_ms(now, NETSCAN_TIMEOUT_MS);
 					}
@@ -2780,13 +3200,10 @@ static void nm_netscan_core(uint32_t ip, int prefix, const uint16_t *ports, int 
 					int err = 0;
 					socklen_t elen = sizeof(err);
 					getsockopt(pfds[i].fd, SOL_SOCKET, SO_ERROR, &err, &elen);
-					if (err == 0 && openCount < NETSCAN_MAX_OPEN) {
-						openResults[openCount].ip = inflight[i].ip;
-						openResults[openCount].port = inflight[i].port;
-						openCount++;
-					} else if (err != 0) {
-						stats.connectRefused++;
-					}
+					if (err == 0)
+						nm_add_open(open, count, &inflight[i].addr, inflight[i].port);
+					else
+						stats->connectRefused++;
 					close(inflight[i].fd);
 					inflight[i] = inflight[--inflightCount];
 				}
@@ -2801,11 +3218,89 @@ static void nm_netscan_core(uint32_t ip, int prefix, const uint16_t *ports, int 
 		clock_gettime(CLOCK_MONOTONIC, &now);
 		for (int i = inflightCount - 1; i >= 0; i--) {
 			if (nm_ts_cmp(now, inflight[i].deadline) >= 0) {
-				stats.pollTimeout++;
+				stats->pollTimeout++;
 				close(inflight[i].fd);
 				inflight[i] = inflight[--inflightCount];
 			}
 		}
+	}
+}
+
+/* Fills in what is known about open[from..to-1]. */
+static void nm_name_hosts(nm_scan_host_t *open, int from, int to, const nm_found_t *found, int foundCount)
+{
+	for (int i = from; i < to; i++) {
+		for (int j = 0; j < foundCount; j++)
+			if (IN6_ARE_ADDR_EQUAL(&found[j].addr, &open[i].addr))
+				open[i].found = &found[j];
+		nm_dns_reverse_lookup(&open[i].addr, open[i].name, sizeof(open[i].name));
+		if (!open[i].name[0] && open[i].found)
+			nm_wsd_get_name(open[i].found, open[i].name, sizeof(open[i].name));
+	}
+}
+
+/* Core scan: probes the hosts of the network (see nm_collect_scan_hosts())
+ * and those found by nm_discover() except this box's own addresses against
+ * ports[] and writes the ones with an open port to NETSCAN_PATH. A device
+ * that is also reachable by IPv6 gets one entry with both addresses
+ * ("address6"). Own addresses are skipped (see nm_get_own_addrs()) so this
+ * box never shows up as a discoverable network share of itself. Caller must
+ * hold g_netscan_mutex - this function touches static buffers and isn't safe
+ * to run concurrently with itself. */
+static void nm_netscan_core(uint32_t ip, int prefix, const uint16_t *ports, int portCount)
+{
+	static nm_found_t found[DISCOVER_MAX_HOSTS];
+	static struct in6_addr hosts[DISCOVER_MAX_HOSTS + NETSCAN_MAX_HOSTS];
+	static uint32_t v4Hosts[NETSCAN_MAX_HOSTS];
+
+	struct timespec scanStart;
+	clock_gettime(CLOCK_MONOTONIC, &scanStart);
+
+	int foundCount = nm_discover(ip, found);
+	int hostCount = 0;
+	for (int i = 0; i < foundCount; i++)
+		hosts[hostCount++] = found[i].addr;
+	int v4Count = nm_collect_scan_hosts(ip, prefix, v4Hosts, NETSCAN_MAX_HOSTS);
+	for (int i = 0; i < v4Count; i++) {
+		struct in6_addr a = nm_map_v4(v4Hosts[i]);
+		bool known = !nm_is_usable(&a);
+		for (int j = 0; j < foundCount && !known; j++)
+			known = IN6_ARE_ADDR_EQUAL(&found[j].addr, &a);
+		if (!known)
+			hosts[hostCount++] = a;
+	}
+
+	static nm_scan_host_t open[NETSCAN_MAX_OPEN];
+	int count = 0;
+	nm_scan_stats_t stats = {0};
+
+	nm_connect_scan(hosts, hostCount, ports, portCount, open, &count, &stats);
+
+	nm_load_nameservers();
+	nm_name_hosts(open, 0, count, found, foundCount);
+
+	/* Windows answers by IPv6 with its link-local address only, so ask for the
+	 * others by name. */
+	int v6Count = 0;
+	for (int i = 0; i < count && v6Count + DNS_MAX_V6 <= DISCOVER_MAX_HOSTS; i++)
+		if (nm_is_v4(&open[i].addr) && open[i].name[0])
+			v6Count += nm_dns_lookup_v6(open[i].name, &hosts[v6Count], DNS_MAX_V6);
+	int known = count;
+	nm_connect_scan(hosts, v6Count, ports, portCount, open, &count, &stats);
+	nm_name_hosts(open, known, count, found, foundCount);
+	nm_read_macs(open, count);
+
+	for (int i = 0; i < count; i++) {
+		if (nm_is_v4(&open[i].addr)) {
+			open[i].device = i;
+			continue;
+		}
+		open[i].device = nm_find_v4_host(open, count, &open[i]);
+		for (int j = 0; j < i && open[i].device < 0; j++)   /* a device without IPv4 */
+			if (!nm_is_v4(&open[j].addr) && ((open[i].hasMac && open[j].hasMac) ? memcmp(open[i].mac, open[j].mac, 6) == 0 : nm_same_identity(&open[i], &open[j])))
+				open[i].device = open[j].device;
+		if (open[i].device < 0)
+			open[i].device = i;
 	}
 
 	FILE *out = fopen(NETSCAN_TMP, "w");
@@ -2813,13 +3308,27 @@ static void nm_netscan_core(uint32_t ip, int prefix, const uint16_t *ports, int 
 		LOG("netscan: cannot write %s: %s\n", NETSCAN_TMP, strerror(errno));
 		return;
 	}
-	g_dns_cache_count = 0;
-	nm_load_nameservers();
+	const char *separator = "";
 	fputs("{\n  \"scan\": [\n", out);
-	for (int i = 0; i < openCount; i++) {
-		const char *hostname = nm_dns_resolve_cached(openResults[i].ip);
-		fprintf(out, "%s    {\"address\": \"%s\", \"port\": %u, \"state\": \"open\", \"hostname\": \"%s\"}",
-			i == 0 ? "" : ",\n", ip_to_str(openResults[i].ip), openResults[i].port, hostname);
+	for (int i = 0; i < count; i++) {
+		if (open[i].device != i)
+			continue;
+		const char *hostname = open[i].name;
+		for (int j = 0; j < count && !hostname[0]; j++)
+			if (open[j].device == i)
+				hostname = open[j].name;
+		for (int p = 0; p < portCount; p++) {
+			int v6 = nm_best_v6(open, count, i, p);
+			bool v4 = nm_is_v4(&open[i].addr) && (open[i].ports & (1u << p));
+			if (!v4 && v6 < 0)
+				continue;
+			fprintf(out, "%s    {\"address\": \"%s\", \"port\": %u, \"state\": \"open\", \"hostname\": \"%s\"",
+				separator, nm_addr_to_str(v4 ? &open[i].addr : &open[v6].addr), ports[p], hostname);
+			if (v4 && v6 >= 0)
+				fprintf(out, ", \"address6\": \"%s\"", nm_addr_to_str(&open[v6].addr));
+			fputs("}", out);
+			separator = ",\n";
+		}
 	}
 	fputs("\n  ]\n}\n", out);
 	fclose(out);
@@ -2829,9 +3338,9 @@ static void nm_netscan_core(uint32_t ip, int prefix, const uint16_t *ports, int 
 		clock_gettime(CLOCK_MONOTONIC, &scanEnd);
 		long elapsedMs = (scanEnd.tv_sec - scanStart.tv_sec) * 1000 +
 			(scanEnd.tv_nsec - scanStart.tv_nsec) / 1000000L;
-		LOG("netscan: wrote %s (%d open, %d hosts scanned) in %ldms "
+		LOG("netscan: wrote %s (%d open, %d hosts scanned, %d answered to the discovery) in %ldms "
 			"[socketFail=%d connectImmediateFail=%d connectRefused=%d pollTimeout=%d]\n",
-			NETSCAN_PATH, openCount, hostCount, elapsedMs,
+			NETSCAN_PATH, count, hostCount, foundCount, elapsedMs,
 			stats.socketFail, stats.connectImmediateFail, stats.connectRefused,
 			stats.pollTimeout);
 	}
